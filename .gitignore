@@ -1,0 +1,11 @@
+# 个人配置文件与运行日志（避免泄露本地代理和快捷键偏好）
+config.json
+app.log
+
+# 临时文件
+*.tmp
+_verify*.exe
+_diag*.exe
+_mem*.exe
+_check*.exe
+ScreenTranslate.exe
