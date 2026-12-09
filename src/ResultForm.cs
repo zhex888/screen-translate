@@ -51,6 +51,7 @@ namespace ScreenTranslate
             Size = new Size(580, 520);
             BackColor = Color.White;
             Font = new Font("Microsoft YaHei UI", 9.5f);
+            ShowInTaskbar = false;
             TopMost = config.AlwaysOnTop;
             KeyPreview = true;
 
@@ -72,6 +73,30 @@ namespace ScreenTranslate
                 return;
             }
             base.OnFormClosing(e);
+        }
+
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == Keys.Escape)
+            {
+                Hide();
+                return true;
+            }
+            if (keyData == (Keys.Control | Keys.Enter))
+            {
+                TriggerRetranslate();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            base.OnVisibleChanged(e);
+            if (!Visible)
+            {
+                Win32.TrimMemory();
+            }
         }
 
         protected override void OnKeyDown(KeyEventArgs e)
