@@ -36,7 +36,9 @@ namespace ScreenTranslate
 
     public class GoogleTranslator
     {
-        private const string Endpoint = "https://translate.googleapis.com/translate_a/single";
+        private const string BatchExecuteEndpoint = "https://translate.google.com/_/TranslateWebserverUi/data/batchexecute";
+        private const string SingleEndpoint = "https://translate.googleapis.com/translate_a/single";
+        private const string Clients5Endpoint = "https://clients5.google.com/translate_a/t";
         private const int MaxChunkChars = 3200;
 
         public static readonly LanguageItem[] SourceLanguages = new LanguageItem[]
@@ -189,6 +191,149 @@ namespace ScreenTranslate
 
         private void TranslateSingle(string text, string sourceLang, string targetLang, out string translated, out string detected)
         {
+            Exception lastErr = null;
+
+            // 1. 优先走谷歌翻译网页端官方 RPC (batchexecute)，共享代理 IP 下极不易触发 429 限流
+            try
+            {
+                TranslateViaBatchExecute(text, sourceLang, targetLang, out translated, out detected);
+                if (!string.IsNullOrEmpty(translated)) return;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+            }
+
+            // 2. 备用通道 A：translate.googleapis.com/translate_a/single (gtx)
+            try
+            {
+                TranslateViaSingleApi(text, sourceLang, targetLang, out translated, out detected);
+                if (!string.IsNullOrEmpty(translated)) return;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+            }
+
+            // 3. 备用通道 B：clients5.google.com/translate_a/t (dict-chrome-ex)
+            try
+            {
+                TranslateViaClients5Api(text, sourceLang, targetLang, out translated, out detected);
+                if (!string.IsNullOrEmpty(translated)) return;
+            }
+            catch (Exception ex)
+            {
+                lastErr = ex;
+            }
+
+            throw lastErr ?? new Exception("谷歌翻译所有通道均请求失败，请检查网络或代理设置。");
+        }
+
+        private void TranslateViaBatchExecute(string text, string sourceLang, string targetLang, out string translated, out string detected)
+        {
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            serializer.MaxJsonLength = int.MaxValue;
+
+            object[] innerPayload = new object[]
+            {
+                new object[] { text, sourceLang, targetLang, true },
+                new object[] { null }
+            };
+            string innerJson = serializer.Serialize(innerPayload);
+            object[] outerPayload = new object[]
+            {
+                new object[]
+                {
+                    new object[] { "MkEWBc", innerJson, null, "generic" }
+                }
+            };
+            string rpcJson = serializer.Serialize(outerPayload);
+            byte[] postBytes = Encoding.UTF8.GetBytes("f.req=" + Uri.EscapeDataString(rpcJson));
+
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(BatchExecuteEndpoint);
+            req.Method = "POST";
+            req.ContentType = "application/x-www-form-urlencoded; charset=utf-8";
+            req.ContentLength = postBytes.Length;
+            ConfigureRequest(req);
+            using (Stream reqStream = req.GetRequestStream())
+            {
+                reqStream.Write(postBytes, 0, postBytes.Length);
+            }
+
+            string body;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (Stream stream = resp.GetResponseStream())
+            using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+            {
+                body = reader.ReadToEnd();
+            }
+
+            // 去除谷歌响应开头的防 XSSI 前缀 ")]}'"
+            int jsonStart = body.IndexOf('[');
+            if (jsonStart < 0) throw new Exception("谷歌翻译返回格式异常");
+            string cleanJson = body.Substring(jsonStart);
+
+            object[] envelope = serializer.DeserializeObject(cleanJson) as object[];
+            string dataJson = null;
+            if (envelope != null)
+            {
+                for (int i = 0; i < envelope.Length; i++)
+                {
+                    object[] item = envelope[i] as object[];
+                    if (item != null && item.Length >= 3 && "wrb.fr".Equals(item[0] as string) && "MkEWBc".Equals(item[1] as string))
+                    {
+                        dataJson = item[2] as string;
+                        break;
+                    }
+                }
+            }
+            if (string.IsNullOrEmpty(dataJson)) throw new Exception("谷歌翻译响应中未找到译文数据");
+
+            object[] parsed = serializer.DeserializeObject(dataJson) as object[];
+            detected = sourceLang;
+            if (parsed != null && parsed.Length > 2 && parsed[2] is string && !string.IsNullOrEmpty((string)parsed[2]))
+            {
+                detected = (string)parsed[2];
+            }
+
+            StringBuilder sb = new StringBuilder();
+            object[] transRoot = (parsed != null && parsed.Length > 1) ? parsed[1] as object[] : null;
+            if (transRoot != null && transRoot.Length > 3 && transRoot[3] is string && !string.IsNullOrEmpty((string)transRoot[3]))
+            {
+                detected = (string)transRoot[3];
+            }
+
+            object[] level0 = (transRoot != null && transRoot.Length > 0) ? transRoot[0] as object[] : null;
+            object[] level1 = (level0 != null && level0.Length > 0) ? level0[0] as object[] : null;
+            object[] segments = (level1 != null && level1.Length > 5) ? level1[5] as object[] : null;
+
+            if (segments != null)
+            {
+                for (int i = 0; i < segments.Length; i++)
+                {
+                    object[] seg = segments[i] as object[];
+                    if (seg == null || seg.Length == 0 || seg[0] == null) continue;
+                    string piece = seg[0].ToString();
+                    bool needsSpace = seg.Length > 2 && seg[2] is bool && (bool)seg[2];
+
+                    if (sb.Length > 0 && needsSpace && piece.Length > 0)
+                    {
+                        char prevCh = sb[sb.Length - 1];
+                        char nextCh = piece[0];
+                        if (prevCh != '\n' && prevCh != ' ' && !(OcrService.IsCjk(prevCh) && OcrService.IsCjk(nextCh)))
+                        {
+                            sb.Append(' ');
+                        }
+                    }
+                    sb.Append(piece);
+                }
+            }
+
+            translated = sb.ToString();
+        }
+
+        private void TranslateViaSingleApi(string text, string sourceLang, string targetLang, out string translated, out string detected)
+        {
             string baseQuery = string.Format(
                 "client=gtx&sl={0}&tl={1}&dt=t",
                 Uri.EscapeDataString(sourceLang),
@@ -197,7 +342,7 @@ namespace ScreenTranslate
             HttpWebRequest req;
             if (text.Length > 900)
             {
-                req = (HttpWebRequest)WebRequest.Create(Endpoint + "?" + baseQuery);
+                req = (HttpWebRequest)WebRequest.Create(SingleEndpoint + "?" + baseQuery);
                 req.Method = "POST";
                 req.ContentType = "application/x-www-form-urlencoded; charset=utf-8";
                 byte[] postBytes = Encoding.UTF8.GetBytes("q=" + Uri.EscapeDataString(text));
@@ -210,7 +355,7 @@ namespace ScreenTranslate
             }
             else
             {
-                string fullUrl = Endpoint + "?" + baseQuery + "&q=" + Uri.EscapeDataString(text);
+                string fullUrl = SingleEndpoint + "?" + baseQuery + "&q=" + Uri.EscapeDataString(text);
                 req = (HttpWebRequest)WebRequest.Create(fullUrl);
                 req.Method = "GET";
                 ConfigureRequest(req);
@@ -226,8 +371,7 @@ namespace ScreenTranslate
 
             JavaScriptSerializer serializer = new JavaScriptSerializer();
             serializer.MaxJsonLength = int.MaxValue;
-            object rootObj = serializer.DeserializeObject(body);
-            object[] root = rootObj as object[];
+            object[] root = serializer.DeserializeObject(body) as object[];
 
             StringBuilder sb = new StringBuilder();
             detected = sourceLang;
@@ -252,6 +396,47 @@ namespace ScreenTranslate
             }
 
             translated = sb.ToString();
+        }
+
+        private void TranslateViaClients5Api(string text, string sourceLang, string targetLang, out string translated, out string detected)
+        {
+            string url = string.Format(
+                "{0}?client=dict-chrome-ex&sl={1}&tl={2}&q={3}",
+                Clients5Endpoint,
+                Uri.EscapeDataString(sourceLang),
+                Uri.EscapeDataString(targetLang),
+                Uri.EscapeDataString(text));
+
+            HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            ConfigureRequest(req);
+
+            string body;
+            using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
+            using (Stream stream = resp.GetResponseStream())
+            using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
+            {
+                body = reader.ReadToEnd();
+            }
+
+            JavaScriptSerializer serializer = new JavaScriptSerializer();
+            serializer.MaxJsonLength = int.MaxValue;
+            object[] root = serializer.DeserializeObject(body) as object[];
+            detected = sourceLang;
+            translated = "";
+            if (root != null && root.Length > 0)
+            {
+                object[] pair = root[0] as object[];
+                if (pair != null && pair.Length > 0 && pair[0] != null)
+                {
+                    translated = pair[0].ToString();
+                    if (pair.Length > 1 && pair[1] is string) detected = (string)pair[1];
+                }
+                else if (root[0] is string)
+                {
+                    translated = (string)root[0];
+                }
+            }
         }
 
         private void ConfigureRequest(HttpWebRequest req)

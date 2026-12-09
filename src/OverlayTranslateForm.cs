@@ -26,6 +26,7 @@ namespace ScreenTranslate
         private Panel _imageHost;
         private PictureBox _pic;
         private Panel _toolbar;
+        private FlowLayoutPanel _toolbarFlow;
         private ComboBox _cmbSrc;
         private ComboBox _cmbDst;
         private Button _btnCompare;
@@ -153,14 +154,30 @@ namespace ScreenTranslate
             flow.Controls.Add(_btnRecapture);
             flow.Controls.Add(_btnClose);
 
+            _toolbarFlow = flow;
             _toolbar.Controls.Add(flow);
-            _toolbar.Width = 548;
+            _toolbar.Width = ComputeToolbarWidth();
 
             Controls.Add(_imageHost);
             Controls.Add(_toolbar);
 
             SelectLang(_cmbSrc, _config.SourceLang);
             SelectLang(_cmbDst, _config.TargetLang);
+        }
+
+        private int ComputeToolbarWidth()
+        {
+            if (_toolbarFlow == null) return 660;
+            _toolbarFlow.PerformLayout();
+            int total = _toolbar.Padding.Horizontal + 12;
+            for (int i = 0; i < _toolbarFlow.Controls.Count; i++)
+            {
+                Control c = _toolbarFlow.Controls[i];
+                Size pref = c.AutoSize ? c.GetPreferredSize(Size.Empty) : c.Size;
+                int w = Math.Max(pref.Width, c.MinimumSize.Width);
+                total += w + c.Margin.Horizontal;
+            }
+            return Math.Max(580, total);
         }
 
         private static ComboBox MakeDarkCombo(int width)
@@ -267,6 +284,7 @@ namespace ScreenTranslate
 
             int imgW = _originalBmp.Width;
             int imgH = _originalBmp.Height;
+            _toolbar.Width = ComputeToolbarWidth();
             int toolbarW = _toolbar.Width;
             int gap = 8;
 
